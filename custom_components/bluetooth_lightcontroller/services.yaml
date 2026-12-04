@@ -1,0 +1,46 @@
+timer_instellen:
+  name: Timer instellen
+  description: Stelt de ingebouwde timer van de lichtstreng of het hele mesh in.
+  fields:
+    config_entry_id: &controller
+      name: Lichtcontroller
+      description: Kies een controller als er meerdere meshes zijn ingesteld.
+      selector:
+        config_entry:
+          integration: bluetooth_lightcontroller
+    adres: &adres
+      name: Adres
+      description: Het decimale adres van de streng. Gebruik 65535 voor het hele mesh.
+      required: true
+      example: 11
+      selector:
+        number:
+          min: 1
+          max: 65535
+          step: 1
+          mode: box
+    uren:
+      name: Uren
+      required: true
+      selector:
+        number:
+          min: 1
+          max: 24
+          step: 1
+          mode: box
+    herhalen:
+      name: Herhalen
+      default: false
+      selector:
+        boolean:
+timer_annuleren:
+  name: Timer annuleren
+  description: Annuleert de ingebouwde timer van een lichtstreng of het hele mesh.
+  fields:
+    config_entry_id: *controller
+    adres: *adres
+status_opvragen:
+  name: Ruwe lampstatus opvragen
+  description: Leest de status- en dimbytes die de lichtstrengen via Bluetooth rapporteren.
+  fields:
+    config_entry_id: *controller

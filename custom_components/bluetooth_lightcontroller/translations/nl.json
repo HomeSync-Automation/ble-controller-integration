@@ -1,0 +1,33 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Lichtmesh toevoegen",
+        "description": "Voeg een Telink SmartLight-mesh toe. Laat het wachtwoord leeg voor het standaardwachtwoord. De ingestelde strengen worden afzonderlijke lampen in Home Assistant.",
+        "data": {
+          "mesh_name": "Meshnaam",
+          "password": "Meshwachtwoord",
+          "nodes": "Adressen van de strengen, gescheiden door komma’s"
+        }
+      },
+      "reconfigure": {
+        "title": "Lichtmesh aanpassen",
+        "description": "Voeg adressen toe of wijzig het wachtwoord van deze mesh. Laat het wachtwoord leeg om het huidige wachtwoord te bewaren.",
+        "data": {
+          "mesh_name": "Huidige meshnaam",
+          "password": "Meshwachtwoord",
+          "nodes": "Adressen van de strengen, gescheiden door komma’s"
+        }
+      }
+    },
+    "error": {
+      "invalid_credentials": "Meshnaam en wachtwoord moeten elk 1 tot 16 UTF-8-bytes bevatten.",
+      "invalid_nodes": "Voer één of meer adressen van 1 tot 255 in, bijvoorbeeld 9, 10, 0x0B."
+    },
+    "abort": {
+      "already_configured": "Deze mesh is al ingesteld.",
+      "unique_id_mismatch": "Houd dezelfde meshnaam bij het aanpassen van deze configuratie.",
+      "reconfigure_successful": "De lichtmesh is bijgewerkt."
+    }
+  }
+}

@@ -1,0 +1,190 @@
+"""Connect to the configured light mesh through Home Assistant Bluetooth."""
+
+import asyncio
+from collections.abc import AsyncIterator, Sequence
+from contextlib import asynccontextmanager, suppress
+from dataclasses import dataclass
+import logging
+from secrets import randbelow, token_bytes
+
+from bleak.backends.characteristic import BleakGATTCharacteristic
+from bleak.backends.device import BLEDevice
+from bleak.exc import BleakError
+from bleak_retry_connector import BleakClientWithServiceCache, establish_connection
+
+from homeassistant.components import bluetooth
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers.dispatcher import async_dispatcher_send
+
+from . import telink
+from .const import CONF_MESH_NAME, CONF_NODES, CONF_PASSWORD, DOMAIN
+
+_LOGGER = logging.getLogger(__name__)
+_GATT_TIMEOUT = 8
+
+
+@dataclass(frozen=True, slots=True)
+class _Session:
+    client: BleakClientWithServiceCache
+    key: bytes
+    mac: bytes
+    command: BleakGATTCharacteristic
+    status: BleakGATTCharacteristic | None
+
+
+class LightMesh:
+    """Use a single short-lived BLE connection per operation on a mesh."""
+
+    def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
+        self._hass = hass
+        self._entry = entry
+        self.name: str = entry.data[CONF_MESH_NAME]
+        self.nodes = tuple(entry.data[CONF_NODES])
+        self.availability_signal = f"{DOMAIN}_{entry.entry_id}_availability"
+        self._credentials = telink.credentials(self.name, entry.data[CONF_PASSWORD])
+        self._lock = asyncio.Lock()
+        self._available: set[str] = set()
+        self._tracked: set[str] = set()
+
+    @property
+    def available(self) -> bool:
+        return bool(self._available)
+
+    @callback
+    def start(self) -> None:
+        self._entry.async_on_unload(bluetooth.async_register_callback(
+            self._hass, self._advertisement,
+            {"manufacturer_id": telink.MANUFACTURER_ID, "connectable": True},
+            bluetooth.BluetoothScanningMode.ACTIVE,
+        ))
+
+    def _matches(self, info: bluetooth.BluetoothServiceInfoBleak) -> bool:
+        name = info.advertisement.local_name or info.name
+        return name.rstrip("\x00") == self.name and telink.advertised_node(info.manufacturer_data) in self.nodes
+
+    @callback
+    def _advertisement(self, info: bluetooth.BluetoothServiceInfoBleak, _change: bluetooth.BluetoothChange) -> None:
+        if not self._matches(info):
+            return
+        was_available = self.available
+        self._available.add(info.address)
+        if info.address not in self._tracked:
+            self._tracked.add(info.address)
+            self._entry.async_on_unload(bluetooth.async_track_unavailable(
+                self._hass, self._unavailable, info.address, connectable=True,
+            ))
+        if not was_available:
+            async_dispatcher_send(self._hass, self.availability_signal)
+
+    @callback
+    def _unavailable(self, info: bluetooth.BluetoothServiceInfoBleak) -> None:
+        was_available = self.available
+        self._available.discard(info.address)
+        if was_available and not self.available:
+            async_dispatcher_send(self._hass, self.availability_signal)
+
+    def _candidates(self) -> list[BLEDevice]:
+        advertisements = bluetooth.async_discovered_service_info(self._hass, connectable=True)
+        return [
+            info.device for info in sorted(advertisements, key=lambda info: info.rssi, reverse=True)
+            if self._matches(info)
+        ]
+
+    @asynccontextmanager
+    async def _connection(self) -> AsyncIterator[_Session]:
+        async with self._lock:
+            devices = self._candidates()
+            if not devices:
+                raise HomeAssistantError("Er is geen ingestelde lichtstreng binnen bereik van een actieve Bluetooth-adapter.")
+
+            last_error: Exception | None = None
+            authentication_error = False
+            for device in devices[:3]:
+                client = None
+                try:
+                    try:
+                        client = await establish_connection(
+                            BleakClientWithServiceCache, device, device.address, max_attempts=2,
+                        )
+                        session = await self._login(client, device.address)
+                    except (BleakError, TimeoutError, OSError, ValueError) as err:
+                        last_error = err
+                        authentication_error |= isinstance(err, ValueError)
+                        _LOGGER.debug("Bluetooth-login via %s mislukt: %s", device.address, err)
+                        continue
+
+                    yield session
+                    return
+                finally:
+                    if client is not None and client.is_connected:
+                        with suppress(BleakError, TimeoutError, OSError):
+                            async with asyncio.timeout(_GATT_TIMEOUT):
+                                await client.disconnect()
+
+            if authentication_error:
+                raise HomeAssistantError("Mesh-login geweigerd. Controleer de meshnaam en het wachtwoord.") from last_error
+            raise HomeAssistantError("Verbinden met de lichtstrengen is mislukt.") from last_error
+
+    async def _login(self, client: BleakClientWithServiceCache, address: str) -> _Session:
+        service = client.services.get_service(telink.SERVICE_UUID)
+        if service is None:
+            raise BleakError("De Telink GATT-service ontbreekt.")
+        pairing = service.get_characteristic(telink.PAIR_UUID)
+        command = service.get_characteristic(telink.COMMAND_UUID)
+        if pairing is None or command is None:
+            raise BleakError("De GATT-kenmerken voor bediening ontbreken.")
+
+        challenge = token_bytes(8)
+        async with asyncio.timeout(_GATT_TIMEOUT):
+            await client.write_gatt_char(pairing, telink.login_request(self._credentials, challenge), response=True)
+            answer = bytes(await client.read_gatt_char(pairing))
+        key = telink.session_key(self._credentials, challenge, answer)
+        mac = bytes.fromhex(address.replace(":", ""))
+        return _Session(client, key, mac, command, service.get_characteristic(telink.STATUS_UUID))
+
+    async def send(self, address: int, commands: Sequence[tuple[int, int]]) -> None:
+        """Write commands in order without replaying a partially sent batch."""
+        async with self._connection() as session:
+            start = randbelow(0xFFFFFF - len(commands)) + 1
+            try:
+                for index, (opcode, parameter) in enumerate(commands):
+                    if index:
+                        await asyncio.sleep(0.09)
+                    frame = telink.command(session.key, session.mac, start + index, address, opcode, parameter)
+                    async with asyncio.timeout(_GATT_TIMEOUT):
+                        await session.client.write_gatt_char(
+                            session.command, frame, response="write" in session.command.properties,
+                        )
+            except (BleakError, TimeoutError, OSError) as err:
+                raise HomeAssistantError("De Bluetooth-opdracht kon niet volledig worden verzonden.") from err
+
+    async def read_status(self) -> dict[str, dict[str, int]]:
+        """Read raw authenticated status bytes without changing the assumed light state."""
+        async with self._connection() as session:
+            if session.status is None:
+                raise HomeAssistantError("De verbonden lichtstreng biedt geen GATT-status aan.")
+            reports: dict[int, tuple[int, int]] = {}
+            received = asyncio.Event()
+
+            def on_status(_sender: BleakGATTCharacteristic, payload: bytearray) -> None:
+                reports.update(telink.status_report(session.key, session.mac, bytes(payload)))
+                if reports.keys() >= set(self.nodes):
+                    received.set()
+
+            try:
+                async with asyncio.timeout(_GATT_TIMEOUT):
+                    await session.client.start_notify(session.status, on_status)
+                    await session.client.write_gatt_char(session.status, b"\x01", response=True)
+            except (BleakError, TimeoutError, OSError) as err:
+                raise HomeAssistantError("De Bluetooth-status kon niet worden opgevraagd.") from err
+
+            with suppress(TimeoutError):
+                await asyncio.wait_for(received.wait(), 2.2)
+            if not reports:
+                raise HomeAssistantError("Er is geen geldig statusbericht ontvangen.")
+            return {
+                f"{node:04X}": {"status": status, "helderheid": brightness}
+                for node, (status, brightness) in sorted(reports.items())
+            }

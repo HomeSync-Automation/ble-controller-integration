@@ -1,0 +1,33 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Add light mesh",
+        "description": "Add a Telink SmartLight mesh. Leave the password blank to use the default. Each configured strand appears as a separate light in Home Assistant.",
+        "data": {
+          "mesh_name": "Mesh name",
+          "password": "Mesh password",
+          "nodes": "Comma-separated strand addresses"
+        }
+      },
+      "reconfigure": {
+        "title": "Reconfigure light mesh",
+        "description": "Add addresses or change this mesh’s password. Leave the password blank to keep the current one.",
+        "data": {
+          "mesh_name": "Current mesh name",
+          "password": "Mesh password",
+          "nodes": "Comma-separated strand addresses"
+        }
+      }
+    },
+    "error": {
+      "invalid_credentials": "The mesh name and password must each be 1 to 16 UTF-8 bytes.",
+      "invalid_nodes": "Enter one or more addresses from 1 to 255, for example 9, 10, 0x0B."
+    },
+    "abort": {
+      "already_configured": "This mesh is already configured.",
+      "unique_id_mismatch": "Keep the same mesh name when reconfiguring this entry.",
+      "reconfigure_successful": "The light mesh has been updated."
+    }
+  }
+}
