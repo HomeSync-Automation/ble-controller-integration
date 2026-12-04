@@ -45,6 +45,17 @@ async def check(config: Path) -> None:
         address=MAC, device=SimpleNamespace(address=MAC), manufacturer_data={telink.MANUFACTURER_ID: bytes(9) + b"\x0b\x00"},
         name="0000", rssi=-42, advertisement=SimpleNamespace(local_name="0000"),
     )
+    stronger = SimpleNamespace(
+        address="A1:B2:C3:D4:E5:F9", device=SimpleNamespace(address="A1:B2:C3:D4:E5:F9"),
+        manufacturer_data={telink.MANUFACTURER_ID: bytes(9) + b"\x09\x00"},
+        name="0000", rssi=-30, advertisement=SimpleNamespace(local_name="0000"),
+    )
+    stale = SimpleNamespace(
+        address="A1:B2:C3:D4:E5:F0", device=SimpleNamespace(address="A1:B2:C3:D4:E5:F0"),
+        manufacturer_data={telink.MANUFACTURER_ID: bytes(9) + b"\x0a\x00"},
+        name="0000", rssi=-20, advertisement=SimpleNamespace(local_name="0000"),
+    )
+    routes = {}
     written = []
     fail_write = False
     open_links = 0
@@ -103,8 +114,13 @@ async def check(config: Path) -> None:
         return FakeClient()
 
     def register_callback(_hass, listener, _matcher, _mode):
-        listener(lamp, None)
+        for advertisement in (lamp, stronger, stale):
+            listener(advertisement, None)
         return lambda: None
+
+    async def scan(_hass, duration):
+        assert duration == 4
+        routes[MAC] = [SimpleNamespace(ble_device=lamp.device, advertisement=SimpleNamespace(rssi=-75))]
 
     expected = iter([
         (11, telink.POWER, 1), (11, 0xF6, 0), (11, telink.DIM, 50),
@@ -124,7 +140,9 @@ async def check(config: Path) -> None:
             patch.object(mesh.bluetooth, "async_discovered_service_info", return_value=[
                 SimpleNamespace(advertisement=SimpleNamespace(local_name=None), name=MAC, manufacturer_data={}, rssi=-42),
             ]),
-            patch.object(mesh.bluetooth, "async_ble_device_from_address", return_value=lamp.device) as resolve,
+            patch.object(mesh.bluetooth, "async_scanner_devices_by_address",
+                         side_effect=lambda _hass, address, connectable: routes.get(address, [])) as resolve,
+            patch.object(mesh.bluetooth, "async_request_active_scan", side_effect=scan) as request_scan,
             patch.object(mesh, "establish_connection", connect),
         ):
             form = await hass.config_entries.flow.async_init(DOMAIN, context={"source": "user"})
@@ -136,7 +154,10 @@ async def check(config: Path) -> None:
             assert sorted(hass.states.async_entity_ids("light")) == ["light.lichtstreng_10", "light.lichtstreng_11", "light.lichtstreng_9"]
 
             entity = "light.lichtstreng_11"
+            routes[stronger.address] = [SimpleNamespace(ble_device=stronger.device, advertisement=SimpleNamespace(rssi=-40))]
             await hass.services.async_call("light", "turn_on", {"entity_id": entity, "brightness": 128, "effect": "Twinkelen"}, blocking=True)
+            request_scan.assert_awaited_once_with(hass, duration=4)
+            routes.pop(stronger.address)
             assert hass.states.get(entity).state == "on"
             assert hass.states.get(entity).attributes["brightness"] == 128
             fail_write = True
@@ -154,7 +175,7 @@ async def check(config: Path) -> None:
             report = await hass.services.async_call(DOMAIN, "status_opvragen", {}, blocking=True, return_response=True)
             assert report["strengen"]["000B"] == {"status": 1, "helderheid": 50}
             assert len(written) == 6 and open_links == 0
-            assert all(call.args == (hass, MAC) and call.kwargs == {"connectable": True} for call in resolve.call_args_list)
+            resolve.assert_any_call(hass, stale.address, connectable=True)
 
             reconfigure = await hass.config_entries.flow.async_init(
                 DOMAIN, context={"source": "reconfigure", "entry_id": result["result"].entry_id},

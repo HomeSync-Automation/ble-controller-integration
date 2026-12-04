@@ -23,6 +23,7 @@ from .const import CONF_MESH_NAME, CONF_NODES, CONF_PASSWORD, DOMAIN
 
 _LOGGER = logging.getLogger(__name__)
 _GATT_TIMEOUT = 8
+_CONNECT_TIMEOUT = 15
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,16 +61,14 @@ class LightMesh:
             bluetooth.BluetoothScanningMode.ACTIVE,
         ))
 
-    def _matches(self, info: bluetooth.BluetoothServiceInfoBleak) -> bool:
-        name = info.advertisement.local_name or info.name
-        return name.rstrip("\x00") == self.name and telink.advertised_node(info.manufacturer_data) in self.nodes
-
     @callback
     def _advertisement(self, info: bluetooth.BluetoothServiceInfoBleak, _change: bluetooth.BluetoothChange) -> None:
-        if not self._matches(info):
+        name = info.advertisement.local_name or info.name
+        node = telink.advertised_node(info.manufacturer_data)
+        if node is None or node not in self.nodes or name.rstrip("\x00") != self.name:
             return
         was_available = self.available
-        self._available[info.address] = info.rssi
+        self._available[info.address] = node
         if info.address not in self._tracked:
             self._tracked.add(info.address)
             self._entry.async_on_unload(bluetooth.async_track_unavailable(
@@ -85,36 +84,43 @@ class LightMesh:
         if was_available and not self.available:
             async_dispatcher_send(self._hass, self.availability_signal)
 
-    def _candidates(self) -> list[BLEDevice]:
-        # A later advertisement can omit the mesh name or manufacturer data.
-        # Use the verified addresses from discovery and resolve the current BLE route.
-        addresses = sorted(self._available, key=self._available.__getitem__, reverse=True)
-        return [
-            device for address in addresses
-            if (device := bluetooth.async_ble_device_from_address(self._hass, address, connectable=True)) is not None
-        ]
+    def _candidates(self, target: int | None) -> list[tuple[int, BLEDevice]]:
+        # HA's shared history can outlive every scanner's route to an address.
+        ranked: list[tuple[bool, int, int, BLEDevice]] = []
+        for address, node in self._available.items():
+            routes = bluetooth.async_scanner_devices_by_address(self._hass, address, connectable=True)
+            best = max(routes, key=lambda route: route.advertisement.rssi, default=None)
+            if best is not None:
+                ranked.append((node != target, -best.advertisement.rssi, node, best.ble_device))
+        ranked.sort(key=lambda route: route[:3])
+        return [(node, device) for _, _, node, device in ranked]
 
     @asynccontextmanager
-    async def _connection(self) -> AsyncIterator[_Session]:
+    async def _connection(self, target: int | None = None) -> AsyncIterator[_Session]:
         async with self._lock:
-            devices = self._candidates()
+            devices = self._candidates(target)
+            if not devices or (target in self.nodes and devices[0][0] != target):
+                await bluetooth.async_request_active_scan(self._hass, duration=4)
+                devices = self._candidates(target)
             if not devices:
-                raise HomeAssistantError("Er is geen ingestelde lichtstreng binnen bereik van een actieve Bluetooth-adapter.")
+                raise HomeAssistantError("De Bluetooth-proxy ziet op dit moment geen bereikbare lichtstreng. Controleer het bereik.")
 
             last_error: Exception | None = None
             authentication_error = False
-            for device in devices[:3]:
+            for node, device in devices[:3]:
                 client = None
                 try:
                     try:
-                        client = await establish_connection(
-                            BleakClientWithServiceCache, device, device.address, max_attempts=2,
-                        )
+                        async with asyncio.timeout(_CONNECT_TIMEOUT):
+                            client = await establish_connection(
+                                BleakClientWithServiceCache, device, device.address, max_attempts=2,
+                            )
                         session = await self._login(client, device.address)
                     except (BleakError, TimeoutError, OSError, ValueError) as err:
                         last_error = err
                         authentication_error |= isinstance(err, ValueError)
-                        _LOGGER.debug("Bluetooth-login via %s mislukt: %s", device.address, err)
+                        _LOGGER.debug("Bluetooth-login voor doel %s via streng %s (%s) mislukt: %s",
+                                      target, node, device.address, err)
                         continue
 
                     yield session
@@ -148,7 +154,7 @@ class LightMesh:
 
     async def send(self, address: int, commands: Sequence[tuple[int, int]]) -> None:
         """Write commands in order without replaying a partially sent batch."""
-        async with self._connection() as session:
+        async with self._connection(address) as session:
             start = randbelow(0xFFFFFF - len(commands)) + 1
             try:
                 for index, (opcode, parameter) in enumerate(commands):
