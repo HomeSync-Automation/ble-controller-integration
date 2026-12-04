@@ -59,6 +59,8 @@ async def check(config: Path) -> None:
     written = []
     fail_write = False
     open_links = 0
+    connections = 0
+    disconnected = asyncio.Event()
 
     class FakeClient:
         def __init__(self) -> None:
@@ -69,6 +71,7 @@ async def check(config: Path) -> None:
             nonlocal open_links
             self.is_connected = False
             open_links -= 1
+            disconnected.set()
 
         async def read_gatt_char(self, characteristic):
             assert characteristic is pairing
@@ -92,6 +95,9 @@ async def check(config: Path) -> None:
                 if fail_write:
                     raise BleakError("simulated write error")
                 sequence = int.from_bytes(payload[:3], "little")
+                if hasattr(self, "sequence"):
+                    assert sequence == self.sequence + 1
+                self.sequence = sequence
                 arguments = next(expected)
                 assert payload == telink.command(self.session, mac_bytes, sequence, *arguments)
                 written.append(arguments)
@@ -108,9 +114,10 @@ async def check(config: Path) -> None:
                 raise AssertionError("Unexpected GATT characteristic")
 
     async def connect(_client, device, _name, **kwargs):
-        nonlocal open_links
+        nonlocal open_links, connections
         assert open_links == 0 and device.address == MAC
         open_links += 1
+        connections += 1
         return FakeClient()
 
     def register_callback(_hass, listener, _matcher, _mode):
@@ -121,10 +128,12 @@ async def check(config: Path) -> None:
     async def scan(_hass, duration):
         assert duration == 4
         routes[MAC] = [SimpleNamespace(ble_device=lamp.device, advertisement=SimpleNamespace(rssi=-75))]
+        routes[stronger.address] = [SimpleNamespace(ble_device=stronger.device, advertisement=SimpleNamespace(rssi=-40))]
 
     expected = iter([
         (11, telink.POWER, 1), (11, 0xF6, 0), (11, telink.DIM, 50),
         (11, telink.POWER, 0), (65535, telink.SET_TIMER, 0x82), (11, telink.CANCEL_TIMER, 0),
+        (11, telink.POWER, 1),
     ])
     hass = HomeAssistant(str(config))
     hass.config.skip_pip = True
@@ -154,9 +163,9 @@ async def check(config: Path) -> None:
             assert sorted(hass.states.async_entity_ids("light")) == ["light.lichtstreng_10", "light.lichtstreng_11", "light.lichtstreng_9"]
 
             entity = "light.lichtstreng_11"
-            routes[stronger.address] = [SimpleNamespace(ble_device=stronger.device, advertisement=SimpleNamespace(rssi=-40))]
             await hass.services.async_call("light", "turn_on", {"entity_id": entity, "brightness": 128, "effect": "Twinkelen"}, blocking=True)
             request_scan.assert_awaited_once_with(hass, duration=4)
+            assert open_links == connections == 1
             routes.pop(stronger.address)
             assert hass.states.get(entity).state == "on"
             assert hass.states.get(entity).attributes["brightness"] == 128
@@ -172,10 +181,16 @@ async def check(config: Path) -> None:
             assert hass.states.get(entity).state == "off"
             await hass.services.async_call(DOMAIN, "timer_instellen", {"adres": 65535, "uren": 2, "herhalen": True}, blocking=True)
             await hass.services.async_call(DOMAIN, "timer_annuleren", {"adres": 11}, blocking=True)
+            assert open_links == 1 and connections == 2
             report = await hass.services.async_call(DOMAIN, "status_opvragen", {}, blocking=True, return_response=True)
             assert report["strengen"]["000B"] == {"status": 1, "helderheid": 50}
             assert len(written) == 6 and open_links == 0
             resolve.assert_any_call(hass, stale.address, connectable=True)
+            disconnected.clear()
+            with patch.object(mesh, "_SESSION_IDLE_TIMEOUT", 0.02):
+                await hass.services.async_call("light", "turn_on", {"entity_id": entity}, blocking=True)
+                await asyncio.wait_for(disconnected.wait(), timeout=1)
+            assert len(written) == 7 and open_links == 0
 
             reconfigure = await hass.config_entries.flow.async_init(
                 DOMAIN, context={"source": "reconfigure", "entry_id": result["result"].entry_id},

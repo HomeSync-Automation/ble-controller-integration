@@ -24,19 +24,22 @@ from .const import CONF_MESH_NAME, CONF_NODES, CONF_PASSWORD, DOMAIN
 _LOGGER = logging.getLogger(__name__)
 _GATT_TIMEOUT = 8
 _CONNECT_TIMEOUT = 15
+_SESSION_IDLE_TIMEOUT = 8
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class _Session:
     client: BleakClientWithServiceCache
     key: bytes
     mac: bytes
     command: BleakGATTCharacteristic
     status: BleakGATTCharacteristic | None
+    node: int
+    sequence: int
 
 
 class LightMesh:
-    """Use a single short-lived BLE connection per operation on a mesh."""
+    """Reuse a single mesh login across commands sent in quick succession."""
 
     def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
         self._hass = hass
@@ -48,6 +51,10 @@ class LightMesh:
         self._lock = asyncio.Lock()
         self._available: dict[str, int] = {}
         self._tracked: set[str] = set()
+        self._session: _Session | None = None
+        self._idle_timer: asyncio.TimerHandle | None = None
+        self._idle_token: object | None = None
+        self._closed = False
 
     @property
     def available(self) -> bool:
@@ -95,47 +102,100 @@ class LightMesh:
         ranked.sort(key=lambda route: route[:3])
         return [(node, device) for _, _, node, device in ranked]
 
-    @asynccontextmanager
-    async def _connection(self, target: int | None = None) -> AsyncIterator[_Session]:
+    async def _disconnect(self, client: BleakClientWithServiceCache | None) -> None:
+        if client is not None and client.is_connected:
+            with suppress(BleakError, TimeoutError, OSError):
+                async with asyncio.timeout(_GATT_TIMEOUT):
+                    await client.disconnect()
+
+    def _cancel_idle_timer(self) -> None:
+        self._idle_token = None
+        if self._idle_timer is not None:
+            self._idle_timer.cancel()
+            self._idle_timer = None
+
+    async def _drop_session(self) -> None:
+        self._cancel_idle_timer()
+        session, self._session = self._session, None
+        if session is not None:
+            await self._disconnect(session.client)
+
+    async def _expire_session(self, token: object) -> None:
         async with self._lock:
+            if self._idle_token is token:
+                await self._drop_session()
+
+    def _arm_idle_timer(self) -> None:
+        token = self._idle_token = object()
+
+        @callback
+        def expire() -> None:
+            self._hass.async_create_task(self._expire_session(token))
+
+        self._idle_timer = self._hass.loop.call_later(_SESSION_IDLE_TIMEOUT, expire)
+
+    async def close(self) -> None:
+        self._closed = True
+        async with self._lock:
+            await self._drop_session()
+
+    async def _open_session(self, target: int | None, devices: list[tuple[int, BLEDevice]]) -> _Session:
+        if not devices:
+            await bluetooth.async_request_active_scan(self._hass, duration=4)
             devices = self._candidates(target)
-            if not devices or (target in self.nodes and devices[0][0] != target):
-                await bluetooth.async_request_active_scan(self._hass, duration=4)
-                devices = self._candidates(target)
-            if not devices:
-                raise HomeAssistantError("De Bluetooth-proxy ziet op dit moment geen bereikbare lichtstreng. Controleer het bereik.")
+        if not devices:
+            raise HomeAssistantError("De Bluetooth-proxy ziet op dit moment geen bereikbare lichtstreng. Controleer het bereik.")
 
-            last_error: Exception | None = None
-            authentication_error = False
-            for node, device in devices[:3]:
-                client = None
-                try:
-                    try:
-                        async with asyncio.timeout(_CONNECT_TIMEOUT):
-                            client = await establish_connection(
-                                BleakClientWithServiceCache, device, device.address, max_attempts=2,
-                            )
-                        session = await self._login(client, device.address)
-                    except (BleakError, TimeoutError, OSError, ValueError) as err:
-                        last_error = err
-                        authentication_error |= isinstance(err, ValueError)
-                        _LOGGER.debug("Bluetooth-login voor doel %s via streng %s (%s) mislukt: %s",
-                                      target, node, device.address, err)
-                        continue
+        last_error: Exception | None = None
+        authentication_error = False
+        for node, device in devices[:3]:
+            client = None
+            session = None
+            try:
+                async with asyncio.timeout(_CONNECT_TIMEOUT):
+                    client = await establish_connection(
+                        BleakClientWithServiceCache, device, device.address, max_attempts=2,
+                    )
+                session = await self._login(client, device.address, node)
+                return session
+            except (BleakError, TimeoutError, OSError, ValueError) as err:
+                last_error = err
+                authentication_error |= isinstance(err, ValueError)
+                _LOGGER.debug("Bluetooth-login voor doel %s via streng %s (%s) mislukt: %r",
+                              target, node, device.address, err)
+            finally:
+                if session is None:
+                    await self._disconnect(client)
 
-                    yield session
-                    return
-                finally:
-                    if client is not None and client.is_connected:
-                        with suppress(BleakError, TimeoutError, OSError):
-                            async with asyncio.timeout(_GATT_TIMEOUT):
-                                await client.disconnect()
+        if authentication_error:
+            raise HomeAssistantError("Mesh-login geweigerd. Controleer de meshnaam en het wachtwoord.") from last_error
+        raise HomeAssistantError("Verbinden met de lichtstrengen is mislukt.") from last_error
 
-            if authentication_error:
-                raise HomeAssistantError("Mesh-login geweigerd. Controleer de meshnaam en het wachtwoord.") from last_error
-            raise HomeAssistantError("Verbinden met de lichtstrengen is mislukt.") from last_error
+    @asynccontextmanager
+    async def _connection(self, target: int | None = None, *, keep_open: bool = True) -> AsyncIterator[_Session]:
+        async with self._lock:
+            if self._closed:
+                raise HomeAssistantError("Deze lichtcontroller is niet geladen.")
+            self._cancel_idle_timer()
+            devices = self._candidates(target)
+            session = self._session
+            direct_route = bool(devices and devices[0][0] == target)
+            if (session is None or not session.client.is_connected or session.sequence >= 0xFFFF00
+                    or (direct_route and session.node != target)):
+                await self._drop_session()
+                session = self._session = await self._open_session(target, devices)
 
-    async def _login(self, client: BleakClientWithServiceCache, address: str) -> _Session:
+            completed = False
+            try:
+                yield session
+                completed = True
+            finally:
+                if completed and keep_open and session.client.is_connected:
+                    self._arm_idle_timer()
+                else:
+                    await self._drop_session()
+
+    async def _login(self, client: BleakClientWithServiceCache, address: str, node: int) -> _Session:
         service = client.services.get_service(telink.SERVICE_UUID)
         if service is None:
             raise BleakError("De Telink GATT-service ontbreekt.")
@@ -150,17 +210,18 @@ class LightMesh:
             answer = bytes(await client.read_gatt_char(pairing))
         key = telink.session_key(self._credentials, challenge, answer)
         mac = bytes.fromhex(address.replace(":", ""))
-        return _Session(client, key, mac, command, service.get_characteristic(telink.STATUS_UUID))
+        return _Session(client, key, mac, command, service.get_characteristic(telink.STATUS_UUID),
+                        node, randbelow(0xFFFF00 - 1) + 1)
 
     async def send(self, address: int, commands: Sequence[tuple[int, int]]) -> None:
         """Write commands in order without replaying a partially sent batch."""
         async with self._connection(address) as session:
-            start = randbelow(0xFFFFFF - len(commands)) + 1
             try:
                 for index, (opcode, parameter) in enumerate(commands):
                     if index:
                         await asyncio.sleep(0.09)
-                    frame = telink.command(session.key, session.mac, start + index, address, opcode, parameter)
+                    frame = telink.command(session.key, session.mac, session.sequence, address, opcode, parameter)
+                    session.sequence += 1
                     async with asyncio.timeout(_GATT_TIMEOUT):
                         await session.client.write_gatt_char(
                             session.command, frame, response="write" in session.command.properties,
@@ -170,7 +231,7 @@ class LightMesh:
 
     async def read_status(self) -> dict[str, dict[str, int]]:
         """Read raw authenticated status bytes without changing the assumed light state."""
-        async with self._connection() as session:
+        async with self._connection(keep_open=False) as session:
             if session.status is None:
                 raise HomeAssistantError("De verbonden lichtstreng biedt geen GATT-status aan.")
             reports: dict[int, tuple[int, int]] = {}

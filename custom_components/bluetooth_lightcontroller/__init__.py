@@ -70,4 +70,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: MeshEntry) -> bool:
 
 async def async_unload_entry(hass: HomeAssistant, entry: MeshEntry) -> bool:
     """Unload the light platform and release the Bluetooth listeners."""
-    return await hass.config_entries.async_unload_platforms(entry, _PLATFORMS)
+    if not await hass.config_entries.async_unload_platforms(entry, _PLATFORMS):
+        return False
+    await entry.runtime_data.close()
+    return True
