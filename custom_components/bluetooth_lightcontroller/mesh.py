@@ -45,7 +45,7 @@ class LightMesh:
         self.availability_signal = f"{DOMAIN}_{entry.entry_id}_availability"
         self._credentials = telink.credentials(self.name, entry.data[CONF_PASSWORD])
         self._lock = asyncio.Lock()
-        self._available: set[str] = set()
+        self._available: dict[str, int] = {}
         self._tracked: set[str] = set()
 
     @property
@@ -69,7 +69,7 @@ class LightMesh:
         if not self._matches(info):
             return
         was_available = self.available
-        self._available.add(info.address)
+        self._available[info.address] = info.rssi
         if info.address not in self._tracked:
             self._tracked.add(info.address)
             self._entry.async_on_unload(bluetooth.async_track_unavailable(
@@ -81,15 +81,17 @@ class LightMesh:
     @callback
     def _unavailable(self, info: bluetooth.BluetoothServiceInfoBleak) -> None:
         was_available = self.available
-        self._available.discard(info.address)
+        self._available.pop(info.address, None)
         if was_available and not self.available:
             async_dispatcher_send(self._hass, self.availability_signal)
 
     def _candidates(self) -> list[BLEDevice]:
-        advertisements = bluetooth.async_discovered_service_info(self._hass, connectable=True)
+        # A later advertisement can omit the mesh name or manufacturer data.
+        # Use the verified addresses from discovery and resolve the current BLE route.
+        addresses = sorted(self._available, key=self._available.__getitem__, reverse=True)
         return [
-            info.device for info in sorted(advertisements, key=lambda info: info.rssi, reverse=True)
-            if self._matches(info)
+            device for address in addresses
+            if (device := bluetooth.async_ble_device_from_address(self._hass, address, connectable=True)) is not None
         ]
 
     @asynccontextmanager

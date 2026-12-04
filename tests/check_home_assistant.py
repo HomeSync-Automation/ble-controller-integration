@@ -121,7 +121,10 @@ async def check(config: Path) -> None:
         with (
             patch.object(mesh.bluetooth, "async_register_callback", register_callback),
             patch.object(mesh.bluetooth, "async_track_unavailable", return_value=lambda: None),
-            patch.object(mesh.bluetooth, "async_discovered_service_info", return_value=[lamp]),
+            patch.object(mesh.bluetooth, "async_discovered_service_info", return_value=[
+                SimpleNamespace(advertisement=SimpleNamespace(local_name=None), name=MAC, manufacturer_data={}, rssi=-42),
+            ]),
+            patch.object(mesh.bluetooth, "async_ble_device_from_address", return_value=lamp.device) as resolve,
             patch.object(mesh, "establish_connection", connect),
         ):
             form = await hass.config_entries.flow.async_init(DOMAIN, context={"source": "user"})
@@ -151,6 +154,7 @@ async def check(config: Path) -> None:
             report = await hass.services.async_call(DOMAIN, "status_opvragen", {}, blocking=True, return_response=True)
             assert report["strengen"]["000B"] == {"status": 1, "helderheid": 50}
             assert len(written) == 6 and open_links == 0
+            assert all(call.args == (hass, MAC) and call.kwargs == {"connectable": True} for call in resolve.call_args_list)
 
             reconfigure = await hass.config_entries.flow.async_init(
                 DOMAIN, context={"source": "reconfigure", "entry_id": result["result"].entry_id},
